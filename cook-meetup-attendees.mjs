@@ -17,6 +17,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rnd = (a, b) => a + Math.random() * (b - a);
 const args = process.argv.slice(2);
 const fi = args.indexOf("--file");
+const oi = args.indexOf("--out");
+const outBase = oi >= 0 ? args[oi + 1] : null;           // e.g. dishes/meetup-event-attendees-sharjah-sat-full
 const urls = fi >= 0
   ? fs.readFileSync(args[fi + 1], "utf8").split(/\s+/).filter(Boolean)
   : args.filter((a) => /^https?:\/\//.test(a));
@@ -31,11 +33,17 @@ const browser = await connect({ autostart: false });
 const { page } = await activePage(browser);
 
 // The Meetup+ upsell reappears on fresh loads. Dismiss ONLY via the free-plan button.
+// "Join Meetup+" renders late and closes slowly (animation + request). Judge only by a VISIBLE
+// dialog containing that title; click the free-plan link at most once per retry, then wait.
+const upsellUp = () => page.evaluate(() => [...document.querySelectorAll('[role="dialog"]')].some((d) => /Join Meetup\+/.test(d.innerText || "") && d.getBoundingClientRect().width > 0)).catch(() => false);
 async function dismissUpsell() {
-  const d = page.locator('[role="dialog"]');
-  if (!(await d.count())) return;
-  const b = page.getByRole("button", { name: "Continue with free plan" });
-  if (await b.count()) { await b.first().click({ timeout: 5000 }).catch(() => {}); await sleep(1500); }
+  for (let i = 0; i < 8 && !(await upsellUp()); i++) await sleep(500);          // it can render late
+  for (let t = 0; t < 3 && (await upsellUp()); t++) {
+    // it is an <a> inside the dialog; Playwright text/role lookups miss it, so click it in-page by exact text
+    await page.evaluate(() => { const e = [...document.querySelectorAll('[role="dialog"] a, [role="dialog"] button')].find((x) => (x.innerText || "").trim() === "Continue with free plan"); if (e) e.click(); }).catch(() => {});
+    for (let i = 0; i < 30 && (await upsellUp()); i++) await sleep(1000);         // wait up to 30s to close
+  }
+  return !(await upsellUp());
 }
 const loggedOut = () => /\/login|\/register/.test(page.url());
 
@@ -80,7 +88,7 @@ for (const [n, url] of urls.entries()) {
 
   await page.goto(base + "attendees/", { waitUntil: "domcontentloaded" }); await sleep(3500);
   if (loggedOut()) { console.error("LOGGED OUT. Stopping."); break; }
-  await dismissUpsell();
+  if (!(await dismissUpsell())) { console.error("Meetup+ upsell will not close (click 'Continue with free plan' in the window). Stopping."); break; }
   const tabBtns = await page.getByRole("button").evaluateAll((els) => els.map((e) => (e.innerText || "").replace(/\s+/g, " ").trim()));
   const tabs = tabBtns.filter((t) => TAB.test(t));
   const counts = {};
@@ -119,7 +127,8 @@ fs.mkdirSync("dishes", { recursive: true });
 const stamp = new Date().toISOString().slice(0, 10);
 const aCols = ["event_id", "event_date", "event_title", "member_id", "member_name", "rsvp_status", "rsvp_timestamp", "guests", "attended", "badges"];
 const sCols = ["event_id", "event_date", "event_title", "url", "capacity", "spots_left", "event_page_attendees", "going_count", "went_count", "waitlist_count", "canceled_count", "rows_shown"];
-const aPath = `dishes/meetup-event-attendees-${stamp}.csv`, sPath = `dishes/meetup-event-summary-${stamp}.csv`;
+const aPath = outBase ? `${outBase}.csv` : `dishes/meetup-event-attendees-${stamp}.csv`;
+const sPath = outBase ? (/attendees/.test(outBase) ? outBase.replace(/attendees/, "summary") : `${outBase}-summary`) + ".csv" : `dishes/meetup-event-summary-${stamp}.csv`;
 fs.writeFileSync(aPath, aCols.join(",") + "\n" + rows.map((r) => aCols.map((c) => csvq(r[c])).join(",")).join("\n") + "\n");
 fs.writeFileSync(sPath, sCols.join(",") + "\n" + summary.map((r) => sCols.map((c) => csvq(r[c])).join(",")).join("\n") + "\n");
 console.log(`\nwrote ${aPath} (${rows.length} rows) and ${sPath} (${summary.length} events)`);
